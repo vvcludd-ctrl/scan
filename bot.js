@@ -880,9 +880,72 @@ bot.action(/^back_summary_(\d+)$/, async (ctx) => {
 });
 
 // ==========================================
-// 13. FILE DOWNLOAD HANDLERS
-// ✅ FIX #4: Wrap answerCbQuery di semua handler download
+// 13. FILE DOWNLOAD HANDLERS (ANTI SOCKET HANG UP)
 // ==========================================
+const zlib = require('zlib');
+const https = require('https');
+
+// Custom agent untuk Telegram API (keepAlive + timeout lebih longgar)
+const telegramAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30000,
+    maxSockets: 5,
+    timeout: 120000
+});
+
+// Helper: Retry dengan exponential backoff
+async function sendWithRetry(sendFn, maxRetries = 3, label = 'file') {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            console.log(`[${label}] Attempt ${attempt}/${maxRetries}...`);
+            return await sendFn();
+        } catch (err) {
+            lastError = err;
+            const errMsg = err.message || '';
+            console.warn(`[${label}] Attempt ${attempt} failed: ${errMsg}`);
+            
+            // Kalau bukan network error, jangan retry (misal file terlalu besar)
+            const retryable = ['socket hang up', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'network'].some(e => errMsg.includes(e));
+            if (!retryable) {
+                console.error(`[${label}] Non-retryable error, stopping.`);
+                throw err;
+            }
+            
+            if (attempt < maxRetries) {
+                const backoff = 2000 * attempt; // 2s, 4s, 6s
+                console.log(`[${label}] Retry in ${backoff}ms...`);
+                await new Promise(r => setTimeout(r, backoff));
+            }
+        }
+    }
+    throw lastError;
+}
+
+// Helper: Bersihkan rawApiData (yang bikin JSON membengkak)
+function cleanScanData(data) {
+    const clean = JSON.parse(JSON.stringify(data)); // deep clone
+    
+    // Hapus rawApiData dari setiap finding
+    if (clean.findings && Array.isArray(clean.findings)) {
+        clean.findings = clean.findings.map(f => {
+            const { rawApiData, ...rest } = f;
+            return rest;
+        });
+    }
+    
+    // Hapus pdf buffer (bisa jadi file terpisah)
+    if (clean.pdfReport && clean.pdfReport.buffer) {
+        clean.pdfReport = {
+            scanId: clean.pdfReport.scanId,
+            size: clean.pdfReport.size,
+            note: 'PDF file tersedia via tombol "Download PDF"'
+        };
+    }
+    
+    return clean;
+}
+
 bot.action(/dl_pdf_(\d+)/, async (ctx) => {
     try {
         const data = db.getScan(ctx.match[1]);
@@ -896,14 +959,34 @@ bot.action(/dl_pdf_(\d+)/, async (ctx) => {
         if (pdfBuffer && pdfBuffer.type === 'Buffer' && Array.isArray(pdfBuffer.data)) {
             pdfBuffer = Buffer.from(pdfBuffer.data);
         }
-        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
         
-        await ctx.replyWithDocument(
-            { source: pdfBuffer, filename: `Laporan_${safeTool}_${data.scanId}.pdf` },
-            { caption: `📄 <b>Laporan PDF</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-        ).catch((e) => console.warn('Gagal kirim PDF:', e.message));
+        const sizeMB = (pdfBuffer.length / 1024 / 1024).toFixed(2);
+        console.log(`[PDF] Size: ${sizeMB} MB, sending...`);
+        
+        // Telegram limit 50MB
+        if (pdfBuffer.length > 50 * 1024 * 1024) {
+            return ctx.reply(`❌ File PDF terlalu besar (${sizeMB} MB). Limit Telegram 50 MB.\nSilakan lihat data via Raw JSON atau minta admin.`);
+        }
+        
+        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        const filename = `Laporan_${safeTool}_${data.scanId}.pdf`;
+        
+        await sendWithRetry(async () => {
+            return await ctx.replyWithDocument(
+                { source: pdfBuffer, filename },
+                { 
+                    caption: `📄 <b>Laporan PDF</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}\nSize: ${sizeMB} MB`, 
+                    parse_mode: 'HTML',
+                    timeout: 120000 // 2 menit timeout
+                }
+            );
+        }, 3, 'PDF');
+        
+        console.log(`[PDF] ✅ Sent successfully`);
+        
     } catch (err) {
-        console.error('[DL_PDF]', err.message);
+        console.error('[DL_PDF] Final error:', err.message);
+        await ctx.reply(`❌ Gagal mengirim PDF setelah 3 percobaan.\n\n<i>Error: ${err.message.slice(0, 100)}</i>\n\n💡 Coba lagi beberapa saat, atau download JSON sebagai alternatif.`, { parse_mode: 'HTML' }).catch(() => {});
     }
 });
 
@@ -914,17 +997,59 @@ bot.action(/dl_json_(\d+)/, async (ctx) => {
         
         safeAnswer(ctx, '⏳ Memproses JSON...');
         
-        const clean = { ...data };
-        if (clean.pdfReport && clean.pdfReport.buffer) delete clean.pdfReport.buffer;
-        const buffer = Buffer.from(JSON.stringify(clean, null, 2), 'utf-8');
-        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        // ✅ CLEAN: hapus rawApiData & pdf buffer
+        const clean = cleanScanData(data);
         
-        await ctx.replyWithDocument(
-            { source: buffer, filename: `Data_${safeTool}_${data.scanId}.json` },
-            { caption: `📦 <b>Raw JSON</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-        ).catch((e) => console.warn('Gagal kirim JSON:', e.message));
+        // Pretty-print JSON (bisa dibaca manusia)
+        const jsonString = JSON.stringify(clean, null, 2);
+        
+        // ✅ GZIP compress — hemat 80-90% ukuran
+        const compressed = zlib.gzipSync(Buffer.from(jsonString, 'utf-8'));
+        
+        const originalSize = (Buffer.byteLength(jsonString) / 1024).toFixed(0);
+        const compressedSize = (compressed.length / 1024).toFixed(0);
+        console.log(`[JSON] Original: ${originalSize} KB → Compressed: ${compressedSize} KB`);
+        
+        // Kalau masih terlalu besar (>40MB), kirim versi minimal tanpa evidence
+        let finalBuffer = compressed;
+        let filename = `Data_${data.tool.title.replace(/[^a-zA-Z0-9]/g, '_')}_${data.scanId}.json.gz`;
+        
+        if (compressed.length > 40 * 1024 * 1024) {
+            console.warn('[JSON] Still too large after gzip, sending minimal version...');
+            const minimal = {
+                scanId: clean.scanId,
+                target: clean.target,
+                tool: clean.tool,
+                scanInfo: clean.scanInfo,
+                severityCounts: clean.severityCounts,
+                findingsCount: clean.findingsCount,
+                findings: (clean.findings || []).map(f => ({
+                    id: f.id, name: f.name, riskLevel: f.riskLevel,
+                    cvss: f.cvss, cves: f.cves, port: f.port,
+                    description: f.description, recommendation: f.recommendation
+                })),
+                note: 'Raw evidence dan evidenceData dihapus karena ukuran terlalu besar'
+            };
+            finalBuffer = zlib.gzipSync(Buffer.from(JSON.stringify(minimal, null, 2), 'utf-8'));
+            filename = `Data_MINIMAL_${data.scanId}.json.gz`;
+        }
+        
+        await sendWithRetry(async () => {
+            return await ctx.replyWithDocument(
+                { source: finalBuffer, filename },
+                { 
+                    caption: `📦 <b>Raw JSON (Compressed)</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}\n\n📉 Original: ${originalSize} KB → 🗜️ Compressed: ${(finalBuffer.length / 1024).toFixed(0)} KB\n\n<i>Extract dengan: gunzip ${filename}</i>`, 
+                    parse_mode: 'HTML',
+                    timeout: 120000
+                }
+            );
+        }, 3, 'JSON');
+        
+        console.log(`[JSON] ✅ Sent successfully`);
+        
     } catch (err) {
-        console.error('[DL_JSON]', err.message);
+        console.error('[DL_JSON] Final error:', err.message);
+        await ctx.reply(`❌ Gagal mengirim JSON setelah 3 percobaan.\n\n<i>Error: ${err.message.slice(0, 100)}</i>`, { parse_mode: 'HTML' }).catch(() => {});
     }
 });
 
@@ -938,13 +1063,22 @@ bot.action(/dl_txt_(\d+)/, async (ctx) => {
         const textOutput = Array.isArray(data.rawOutput) ? data.rawOutput.join('\n') : String(data.rawOutput);
         const buffer = Buffer.from(textOutput, 'utf-8');
         const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        const filename = `Raw_${safeTool}_${data.scanId}.txt`;
         
-        await ctx.replyWithDocument(
-            { source: buffer, filename: `Raw_${safeTool}_${data.scanId}.txt` },
-            { caption: `📝 <b>Raw Text</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-        ).catch((e) => console.warn('Gagal kirim TXT:', e.message));
+        await sendWithRetry(async () => {
+            return await ctx.replyWithDocument(
+                { source: buffer, filename },
+                { 
+                    caption: `📝 <b>Raw Text</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, 
+                    parse_mode: 'HTML',
+                    timeout: 120000
+                }
+            );
+        }, 3, 'TXT');
+        
     } catch (err) {
-        console.error('[DL_TXT]', err.message);
+        console.error('[DL_TXT] Final error:', err.message);
+        await ctx.reply(`❌ Gagal mengirim TXT: <i>${err.message.slice(0, 100)}</i>`, { parse_mode: 'HTML' }).catch(() => {});
     }
 });
 
