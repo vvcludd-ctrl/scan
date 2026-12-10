@@ -3,11 +3,26 @@ const config = require('./config.json');
 const db = require('./database');
 const scanner = require('./tools');
 
+// ==========================================
+// ✅ FIX #1: GLOBAL SAFETY NET (Anti Crash Loop)
+// ==========================================
+// Tangkap semua unhandled promise rejection agar bot tidak mati
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('[UNHANDLED REJECTION]', reason?.message || reason);
+    // JANGAN process.exit() - biarkan bot tetap hidup
+});
+
+// Tangkap uncaught exception (sebagai last resort)
+process.on('uncaughtException', (err) => {
+    console.error('[UNCAUGHT EXCEPTION]', err.message);
+    // JANGAN process.exit() - Railway akan restart jika bot benar-benar crash
+    // Tapi jika kita bisa recover, lebih baik tetap hidup
+});
+
 const bot = new Telegraf(config.BOT_TOKEN, { handlerTimeout: 300000 });
 
 // ==========================================
 // 1. SESSION & ERROR HANDLER
-// ✅ FIX BUG 2: Session key pakai chatId_userId (aman untuk private & grup)
 // ==========================================
 const sessions = new Map();
 bot.use((ctx, next) => {
@@ -23,17 +38,52 @@ bot.use((ctx, next) => {
     return next();
 });
 
-// Helper untuk reset session tool (dipakai di banyak tempat)
 function resetToolSession(ctx) {
     ctx.session.tool = null;
     ctx.session.toolName = null;
 }
 
+// ==========================================
+// ✅ FIX #2: ERROR HANDLER LEBIH PINTAR
+// ==========================================
 bot.catch((err, ctx) => {
-    console.error(`[ERROR] ${ctx.updateType}:`, err.message);
-    if (err.description && err.description.includes('message is not modified')) return;
+    const errMsg = err?.message || String(err);
+    const errDesc = err?.response?.description || err?.description || '';
+    
+    // Abaikan error yang TIDAK perlu dilaporkan ke user (noise)
+    const ignorableErrors = [
+        'message is not modified',
+        'query is too old and response timeout expired',
+        'query ID is invalid',
+        'wrong file identifier/HTTP URL specified',
+        'Too Many Requests',  // Rate limit Telegram
+        'ETIMEDOUT',          // Network issue sementara
+        'ECONNRESET',
+        'ENOTFOUND'
+    ];
+    
+    if (ignorableErrors.some(e => errMsg.includes(e) || errDesc.includes(e))) {
+        // Cukup log, tidak perlu balas user
+        console.warn(`[IGNORED] ${ctx.updateType || 'unknown'}: ${errMsg}`);
+        return;
+    }
+    
+    // Log error yang benar-benar serius
+    console.error(`[ERROR] ${ctx.updateType}:`, errMsg);
+    
+    // Balas user dengan aman (tanpa await, dengan catch)
     ctx.reply('⚠️ Terjadi kesalahan sistem. Silakan coba lagi.').catch(() => {});
 });
+
+// ==========================================
+// ✅ FIX #3: HELPER UNTUK answerCbQuery (Anti-Crash)
+// ==========================================
+// Semua answerCbQuery dibungkus ini supaya kalau timeout/expired, tidak crash
+function safeAnswer(ctx, text, options = {}) {
+    return ctx.answerCbQuery(text, options).catch((e) => {
+        // Diam-diam abaikan - ini noise yang umum terjadi
+    });
+}
 
 // ==========================================
 // 2. MIDDLEWARE WHITELIST
@@ -154,22 +204,21 @@ bot.start((ctx) => {
                         `<i>Harap tunggu hingga proses selesai sebelum menjalankan perintah lain.</i>`,
                         { parse_mode: 'HTML' });
     }
-    resetToolSession(ctx); // ✅ FIX BUG 1
+    resetToolSession(ctx);
     showMainMenu(ctx, false);
 });
 
 bot.action('menu_utama', (ctx) => {
-    if (ctx.session.isScanning) return ctx.answerCbQuery('⏳ Scan sedang berjalan. Mohon tunggu.', { show_alert: true });
-    resetToolSession(ctx); // ✅ FIX BUG 1: Bersihkan session saat kembali ke menu utama
+    if (ctx.session.isScanning) return safeAnswer(ctx, '⏳ Scan sedang berjalan. Mohon tunggu.', { show_alert: true });
+    resetToolSession(ctx);
     showMainMenu(ctx, true);
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
 // 4B. NETWORK UTILITIES MENU
 // ==========================================
 bot.action('network_utils', (ctx) => {
-    // ✅ FIX BUG 1: Bersihkan session saat kembali ke Network Utilities
     resetToolSession(ctx);
     
     const text = `📡 <b>NETWORK UTILITIES</b>\n` +
@@ -190,16 +239,14 @@ bot.action('network_utils', (ctx) => {
     ]);
     
     ctx.editMessageText(text, { parse_mode: 'HTML', ...keyboard }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
 // 5. PROFILE, SUPPORT, ABOUT
 // ==========================================
 bot.action('profile_menu', (ctx) => {
-    // ✅ FIX BUG 1: Bersihkan session saat navigasi
     resetToolSession(ctx);
-    
     const user = ctx.from;
     const stats = db.getUserStats(user.id);
     const regDate = stats.user && stats.user.added_at ? new Date(stats.user.added_at + 'Z').toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', dateStyle: 'medium', timeStyle: 'short' }) : 'N/A';
@@ -219,12 +266,11 @@ bot.action('profile_menu', (ctx) => {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali ke Menu', 'menu_utama')]])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 bot.action('support_menu', (ctx) => {
     resetToolSession(ctx);
-    
     const text = `🆘 <b>SUPPORT / BANTUAN</b>\n` +
                  `━━━━━━━━━━━━━━━━━━━━━\n\n` +
                  `Butuh bantuan? Hubungi admin:\n\n` +
@@ -239,12 +285,11 @@ bot.action('support_menu', (ctx) => {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali ke Menu', 'menu_utama')]])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 bot.action('about_menu', (ctx) => {
     resetToolSession(ctx);
-    
     const text = `ℹ️ <b>TENTANG BOT</b>\n` +
                  `━━━━━━━━━━━━━━━━━━━━━\n\n` +
                  `Bot ini dikembangkan sebagai alat bantu untuk\n` +
@@ -265,14 +310,14 @@ bot.action('about_menu', (ctx) => {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali ke Menu', 'menu_utama')]])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
 // 6. ADMIN PANEL
 // ==========================================
 bot.action('admin_panel', (ctx) => {
-    if (!db.isAdmin(ctx.from.id, config.ADMIN_ID)) return ctx.answerCbQuery('Akses ditolak.');
+    if (!db.isAdmin(ctx.from.id, config.ADMIN_ID)) return safeAnswer(ctx, 'Akses ditolak.', { show_alert: true });
     resetToolSession(ctx);
     
     const users = db.getAllUsers();
@@ -294,13 +339,16 @@ bot.action('admin_panel', (ctx) => {
             [Markup.button.callback('🔙 Kembali ke Menu', 'menu_utama')]
         ])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 bot.action('admin_listusers', (ctx) => {
-    if (!db.isAdmin(ctx.from.id, config.ADMIN_ID)) return ctx.answerCbQuery('Akses ditolak.');
+    if (!db.isAdmin(ctx.from.id, config.ADMIN_ID)) return safeAnswer(ctx, 'Akses ditolak.', { show_alert: true });
     const users = db.getAllUsers();
-    if (users.length === 0) return ctx.editMessageText('📋 Belum ada user terdaftar.', { ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali', 'admin_panel')]]) });
+    if (users.length === 0) {
+        ctx.editMessageText('📋 Belum ada user terdaftar.', { ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali', 'admin_panel')]]) }).catch(() => {});
+        return safeAnswer(ctx);
+    }
     
     let list = `📋 <b>DAFTAR USER (${users.length})</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n`;
     users.slice(0, 20).forEach((u, i) => {
@@ -312,7 +360,7 @@ bot.action('admin_listusers', (ctx) => {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali', 'admin_panel')]])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 bot.command('adduser', (ctx) => {
@@ -345,7 +393,7 @@ bot.command('id', (ctx) => {
 });
 
 // ==========================================
-// 7. TOOL CONFIG & RICH INFO
+// 7. TOOL CONFIG
 // ==========================================
 const toolConfig = {
     scan_website: {
@@ -408,17 +456,15 @@ const toolConfig = {
 };
 
 // ==========================================
-// 8. TOOL CLICK HANDLER (DENGAN WARNING)
+// 8. TOOL CLICK HANDLER
 // ==========================================
 Object.keys(toolConfig).forEach(action => {
     bot.action(action, async (ctx) => {
-        if (ctx.session.isScanning) return ctx.answerCbQuery('⏳ Scan sedang berjalan.', { show_alert: true });
+        if (ctx.session.isScanning) return safeAnswer(ctx, '⏳ Scan sedang berjalan.', { show_alert: true });
         const t = toolConfig[action];
         
-        // Reset tool session terlebih dahulu (mencegah state nyangkut dari tool sebelumnya)
         resetToolSession(ctx);
         
-        // JANGAN set session kalau tool punya warning (butuh konfirmasi dulu)
         if (!t.warning) {
             ctx.session.tool = t.key;
             ctx.session.toolName = t.name;
@@ -469,20 +515,18 @@ Object.keys(toolConfig).forEach(action => {
                 ...Markup.inlineKeyboard([[Markup.button.callback('❌ Batalkan', backTarget)]])
             }).catch(() => {});
         }
-        ctx.answerCbQuery();
+        safeAnswer(ctx);
     });
 });
 
-// Handler konfirmasi untuk tool dengan warning
 bot.action(/^confirm_(.+)$/, async (ctx) => {
     const action = ctx.match[1];
     const t = toolConfig[action];
-    if (!t || !t.warning) return ctx.answerCbQuery('❌ Invalid action.', { show_alert: true });
+    if (!t || !t.warning) return safeAnswer(ctx, '❌ Invalid action.', { show_alert: true });
     
     ctx.session.tool = t.key;
     ctx.session.toolName = t.name;
     
-    // Audit log untuk domain-finder
     if (t.key === 'domain-finder') {
         const auditTime = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
         console.log(`[AUDIT DOMAIN-FINDER] User ${ctx.from.id} (@${ctx.from.username || 'N/A'}) confirmed at ${auditTime}`);
@@ -511,7 +555,7 @@ bot.action(/^confirm_(.+)$/, async (ctx) => {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('❌ Batalkan', 'network_utils')]])
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
@@ -554,7 +598,6 @@ function buildSummaryText(data) {
         text += `</blockquote>`;
     } else if (data.tool.key === 'domain-finder') {
         if (total === 0) {
-            // ✅ FIX BUG 4: Pesan lebih netral & tidak misleading
             text += `📊 <b>HASIL PENCARIAN</b>\n` +
                     `<blockquote>ℹ️ Tidak ada domain tambahan ditemukan.\n\n` +
                     `<b>Kemungkinan penyebab:</b>\n` +
@@ -660,7 +703,6 @@ bot.on('text', async (ctx) => {
     const toolName = ctx.session.toolName;
     const isRawTool = RAW_TOOLS.includes(toolKey);
 
-    // ✅ FIX BUG 1: Reset tool session segera setelah diambil
     ctx.session.tool = null;
     ctx.session.isScanning = true;
     ctx.session.currentTarget = target;
@@ -681,20 +723,18 @@ bot.action(/find_(\d+)_(\d+)/, async (ctx) => {
     const data = db.getScan(scanId);
 
     if (!data || !data.findings || data.findings.length === 0) {
-        return ctx.answerCbQuery('Data temuan tidak ditemukan.', { show_alert: true });
+        return safeAnswer(ctx, 'Data temuan tidak ditemukan.', { show_alert: true });
     }
 
-    // ✅ FIX BUG 3: Bounds check index
     if (index < 0 || index >= data.findings.length) {
-        return ctx.answerCbQuery('❌ Index temuan tidak valid. Silakan refresh dari Ringkasan.', { show_alert: true });
+        return safeAnswer(ctx, '❌ Index temuan tidak valid. Silakan refresh dari Ringkasan.', { show_alert: true });
     }
 
     const f = data.findings[index];
     if (!f) {
-        return ctx.answerCbQuery('❌ Data temuan kosong. Silakan refresh.', { show_alert: true });
+        return safeAnswer(ctx, '❌ Data temuan kosong. Silakan refresh.', { show_alert: true });
     }
     
-    // Handle jika ini adalah hasil Domain Finder
     if (data.tool.key === 'domain-finder') {
         let text = `🏢 <b>DETAIL DOMAIN #${index + 1}</b>\n`;
         text += `━━━━━━━━━━━━━━━━━━━━━\n\n`;
@@ -716,7 +756,7 @@ bot.action(/find_(\d+)_(\d+)/, async (ctx) => {
                 [Markup.button.callback('🔙 Kembali ke Ringkasan', `back_summary_${scanId}`)]
             ]) 
         }).catch(() => {});
-        return ctx.answerCbQuery();
+        return safeAnswer(ctx);
     }
 
     const riskLabel = { high: 'HIGH', medium: 'MEDIUM', low: 'LOW', info: 'INFO', critical: 'CRITICAL' }[f.riskLevel] || 'UNKNOWN';
@@ -764,7 +804,7 @@ bot.action(/find_(\d+)_(\d+)/, async (ctx) => {
     buttons.push([Markup.button.callback('🔙 Kembali ke Ringkasan', `back_summary_${scanId}`)]);
 
     await ctx.editMessageText(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
@@ -774,17 +814,16 @@ bot.action(/full_(\d+)_(\d+)/, async (ctx) => {
     const index = parseInt(ctx.match[1]);
     const scanId = ctx.match[2];
     const data = db.getScan(scanId);
-    if (!data) return ctx.answerCbQuery('Data tidak ditemukan.');
+    if (!data) return safeAnswer(ctx, 'Data tidak ditemukan.', { show_alert: true });
 
-    // ✅ FIX BUG 3: Bounds check
     if (!data.findings || index < 0 || index >= data.findings.length) {
-        return ctx.answerCbQuery('❌ Data temuan tidak valid.', { show_alert: true });
+        return safeAnswer(ctx, '❌ Data temuan tidak valid.', { show_alert: true });
     }
 
     const f = data.findings[index];
-    if (!f) return ctx.answerCbQuery('❌ Data temuan kosong.', { show_alert: true });
+    if (!f) return safeAnswer(ctx, '❌ Data temuan kosong.', { show_alert: true });
 
-    ctx.answerCbQuery('⏳ Menyiapkan detail lengkap...');
+    safeAnswer(ctx, '⏳ Menyiapkan detail lengkap...');
 
     let full = `<b>📄 DETAIL LENGKAP #${index + 1}</b>\n`;
     full += `<b>${escapeHTML(f.name)}</b>\n\n`;
@@ -819,12 +858,12 @@ bot.action(/full_(\d+)_(\d+)/, async (ctx) => {
         await ctx.replyWithDocument(
             { source: buffer, filename: `Finding_${index + 1}_${scanId}.txt` },
             { caption: `📄 Detail lengkap untuk temuan #${index + 1}` }
-        );
+        ).catch(() => {});
     } else {
         await ctx.reply(full, {
             parse_mode: 'HTML',
             ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Kembali ke Detail', `find_${index}_${scanId}`)]])
-        });
+        }).catch(() => {});
     }
 });
 
@@ -833,71 +872,103 @@ bot.action(/full_(\d+)_(\d+)/, async (ctx) => {
 // ==========================================
 bot.action(/^back_summary_(\d+)$/, async (ctx) => {
     const data = db.getScan(ctx.match[1]);
-    if (!data) return ctx.answerCbQuery('Data tidak ditemukan.');
+    if (!data) return safeAnswer(ctx, 'Data tidak ditemukan.', { show_alert: true });
     await ctx.editMessageText(buildSummaryText(data), {
         parse_mode: 'HTML', ...buildSummaryButtons(data)
     }).catch(() => {});
-    ctx.answerCbQuery();
+    safeAnswer(ctx);
 });
 
 // ==========================================
 // 13. FILE DOWNLOAD HANDLERS
+// ✅ FIX #4: Wrap answerCbQuery di semua handler download
 // ==========================================
 bot.action(/dl_pdf_(\d+)/, async (ctx) => {
-    const data = db.getScan(ctx.match[1]);
-    if (!data || !data.pdfReport || !data.pdfReport.buffer) {
-        return ctx.answerCbQuery('❌ PDF tidak tersedia untuk modul ini.', { show_alert: true });
-    }
-    ctx.answerCbQuery('⏳ Memproses PDF...');
-    let pdfBuffer = data.pdfReport.buffer;
-    if (pdfBuffer && pdfBuffer.type === 'Buffer' && Array.isArray(pdfBuffer.data)) {
-        pdfBuffer = Buffer.from(pdfBuffer.data);
-    }
-    const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
     try {
+        const data = db.getScan(ctx.match[1]);
+        if (!data || !data.pdfReport || !data.pdfReport.buffer) {
+            return safeAnswer(ctx, '❌ PDF tidak tersedia untuk modul ini.', { show_alert: true });
+        }
+        
+        safeAnswer(ctx, '⏳ Memproses PDF...');
+        
+        let pdfBuffer = data.pdfReport.buffer;
+        if (pdfBuffer && pdfBuffer.type === 'Buffer' && Array.isArray(pdfBuffer.data)) {
+            pdfBuffer = Buffer.from(pdfBuffer.data);
+        }
+        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        
         await ctx.replyWithDocument(
             { source: pdfBuffer, filename: `Laporan_${safeTool}_${data.scanId}.pdf` },
             { caption: `📄 <b>Laporan PDF</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-        );
-    } catch (err) { ctx.reply('❌ Gagal mengirim PDF.'); }
+        ).catch((e) => console.warn('Gagal kirim PDF:', e.message));
+    } catch (err) {
+        console.error('[DL_PDF]', err.message);
+    }
 });
 
 bot.action(/dl_json_(\d+)/, async (ctx) => {
-    const data = db.getScan(ctx.match[1]);
-    if (!data) return ctx.answerCbQuery('Data tidak ditemukan.');
-    ctx.answerCbQuery('⏳ Memproses JSON...');
-    const clean = { ...data };
-    if (clean.pdfReport && clean.pdfReport.buffer) delete clean.pdfReport.buffer;
-    const buffer = Buffer.from(JSON.stringify(clean, null, 2), 'utf-8');
-    const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
-    await ctx.replyWithDocument(
-        { source: buffer, filename: `Data_${safeTool}_${data.scanId}.json` },
-        { caption: `📦 <b>Raw JSON</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-    );
+    try {
+        const data = db.getScan(ctx.match[1]);
+        if (!data) return safeAnswer(ctx, 'Data tidak ditemukan.', { show_alert: true });
+        
+        safeAnswer(ctx, '⏳ Memproses JSON...');
+        
+        const clean = { ...data };
+        if (clean.pdfReport && clean.pdfReport.buffer) delete clean.pdfReport.buffer;
+        const buffer = Buffer.from(JSON.stringify(clean, null, 2), 'utf-8');
+        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        
+        await ctx.replyWithDocument(
+            { source: buffer, filename: `Data_${safeTool}_${data.scanId}.json` },
+            { caption: `📦 <b>Raw JSON</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
+        ).catch((e) => console.warn('Gagal kirim JSON:', e.message));
+    } catch (err) {
+        console.error('[DL_JSON]', err.message);
+    }
 });
 
 bot.action(/dl_txt_(\d+)/, async (ctx) => {
-    const data = db.getScan(ctx.match[1]);
-    if (!data || !data.rawOutput) return ctx.answerCbQuery('❌ Raw TXT tidak tersedia.');
-    ctx.answerCbQuery('⏳ Memproses TXT...');
-    const textOutput = Array.isArray(data.rawOutput) ? data.rawOutput.join('\n') : String(data.rawOutput);
-    const buffer = Buffer.from(textOutput, 'utf-8');
-    const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
-    await ctx.replyWithDocument(
-        { source: buffer, filename: `Raw_${safeTool}_${data.scanId}.txt` },
-        { caption: `📝 <b>Raw Text</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
-    );
+    try {
+        const data = db.getScan(ctx.match[1]);
+        if (!data || !data.rawOutput) return safeAnswer(ctx, '❌ Raw TXT tidak tersedia.', { show_alert: true });
+        
+        safeAnswer(ctx, '⏳ Memproses TXT...');
+        
+        const textOutput = Array.isArray(data.rawOutput) ? data.rawOutput.join('\n') : String(data.rawOutput);
+        const buffer = Buffer.from(textOutput, 'utf-8');
+        const safeTool = data.tool.title.replace(/[^a-zA-Z0-9]/g, '_');
+        
+        await ctx.replyWithDocument(
+            { source: buffer, filename: `Raw_${safeTool}_${data.scanId}.txt` },
+            { caption: `📝 <b>Raw Text</b>\nModul: ${data.tool.title}\nTarget: ${data.target.resolved}`, parse_mode: 'HTML' }
+        ).catch((e) => console.warn('Gagal kirim TXT:', e.message));
+    } catch (err) {
+        console.error('[DL_TXT]', err.message);
+    }
 });
 
-bot.action('noop', (ctx) => ctx.answerCbQuery());
+bot.action('noop', (ctx) => safeAnswer(ctx));
 
 // ==========================================
-// 14. LAUNCH
+// ✅ FIX #5: LAUNCH DENGAN dropPendingUpdates
 // ==========================================
-bot.launch().then(() => {
+// Ini KUNCI untuk memutus crash loop!
+// Update lama (yang sudah expired) akan dibuang sebelum bot mulai processing.
+bot.launch({
+    dropPendingUpdates: true  // ✅ JANGAN DIHAPUS!
+}).then(() => {
     console.log('====================================');
     console.log('🤖 PENTEST SCANNER BOT ONLINE');
     console.log('====================================');
+    console.log('✅ dropPendingUpdates: ON (anti poison message)');
+    console.log('✅ Unhandled rejection handler: ACTIVE');
+    console.log('✅ Safe answerCbQuery: ACTIVE');
+    console.log('====================================');
+}).catch((err) => {
+    console.error('❌ Gagal launch bot:', err.message);
+    process.exit(1);
 });
+
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
